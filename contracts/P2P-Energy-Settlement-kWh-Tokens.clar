@@ -10,6 +10,8 @@
 (define-constant err-trade-not-found (err u106))
 (define-constant err-invalid-trade (err u107))
 
+(define-constant err-invalid-period (err u108))
+
 (define-map households principal {
     is-producer: bool,
     is-consumer: bool,
@@ -177,6 +179,86 @@
         (map-set households recipient (merge recipient-data {
             kwh-consumed: (+ (get kwh-consumed recipient-data) kwh-amount)
         }))
+        (ok true)
+    )
+)
+
+
+
+(define-map hourly-demand uint { 
+    hour-key: uint,
+    total-kwh-requested: uint,
+    trade-count: uint,
+    average-price: uint
+})
+
+(define-data-var baseline-price uint u10)
+(define-data-var current-demand-multiplier uint u100)
+(define-data-var demand-tracking-window uint u24)
+
+;; Add after line 54 (read-only functions)
+(define-read-only (get-demand-level (hour-key uint))
+    (default-to 
+        { hour-key: hour-key, total-kwh-requested: u0, trade-count: u0, average-price: u10 }
+        (map-get? hourly-demand hour-key)
+    )
+)
+
+(define-read-only (get-suggested-price)
+    (let (
+        (base-price (var-get baseline-price))
+        (multiplier (var-get current-demand-multiplier))
+    )
+        (/ (* base-price multiplier) u100)
+    )
+)
+
+(define-read-only (calculate-price-for-demand (kwh-requested uint))
+    (let (
+        (current-hour (mod stacks-block-height u24))
+        (demand-data (get-demand-level current-hour))
+        (total-demand (+ (get total-kwh-requested demand-data) kwh-requested))
+        (base-price (var-get baseline-price))
+    )
+        (if (> total-demand u1000)
+            (/ (* base-price u150) u100)
+            (if (> total-demand u500)
+                (/ (* base-price u125) u100)
+                base-price
+            )
+        )
+    )
+)
+
+;; Add after line 95 (public functions)
+(define-public (record-demand (kwh-amount uint) (price-offered uint))
+    (let (
+        (current-hour (mod stacks-block-height u24))
+        (existing-demand (get-demand-level current-hour))
+        (new-total-kwh (+ (get total-kwh-requested existing-demand) kwh-amount))
+        (new-trade-count (+ (get trade-count existing-demand) u1))
+        (new-avg-price (/ (+ (* (get average-price existing-demand) (get trade-count existing-demand)) price-offered) new-trade-count))
+    )
+        (map-set hourly-demand current-hour {
+            hour-key: current-hour,
+            total-kwh-requested: new-total-kwh,
+            trade-count: new-trade-count,
+            average-price: new-avg-price
+        })
+        (var-set current-demand-multiplier 
+            (if (> new-total-kwh u1000) u150
+                (if (> new-total-kwh u500) u125 u100)
+            )
+        )
+        (ok true)
+    )
+)
+
+(define-public (update-baseline-price (new-price uint))
+    (begin
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (asserts! (> new-price u0) err-invalid-amount)
+        (var-set baseline-price new-price)
         (ok true)
     )
 )
