@@ -262,3 +262,99 @@
         (ok true)
     )
 )
+
+(define-map scheduled-contracts uint {
+    seller: principal,
+    buyer: principal,
+    kwh-amount: uint,
+    locked-price: uint,
+    delivery-block: uint,
+    created-at: uint,
+    status: (string-ascii 10),
+    escrow-held: bool
+})
+
+(define-data-var next-contract-id uint u1)
+(define-constant err-too-early (err u109))
+(define-constant err-delivery-passed (err u110))
+(define-constant err-contract-not-found (err u111))
+(define-constant err-invalid-status (err u112))
+
+(define-read-only (get-scheduled-contract (contract-id uint))
+    (map-get? scheduled-contracts contract-id)
+)
+
+(define-read-only (can-claim-delivery (contract-id uint))
+    (match (map-get? scheduled-contracts contract-id)
+        contract-data 
+            (and 
+                (>= stacks-block-height (get delivery-block contract-data))
+                (is-eq (get status contract-data) "active")
+            )
+        false
+    )
+)
+
+(define-public (create-scheduled-contract (buyer principal) (kwh-amount uint) (price-per-kwh uint) (blocks-until-delivery uint))
+    (let (
+        (contract-id (var-get next-contract-id))
+        (delivery-block (+ stacks-block-height blocks-until-delivery))
+        (total-price (* kwh-amount price-per-kwh))
+    )
+        (asserts! (> kwh-amount u0) err-invalid-amount)
+        (asserts! (> price-per-kwh u0) err-invalid-amount)
+        (asserts! (> blocks-until-delivery u0) err-too-early)
+        (asserts! (>= (ft-get-balance kwh-token tx-sender) kwh-amount) err-insufficient-balance)
+        (try! (ft-transfer? kwh-token kwh-amount tx-sender (as-contract tx-sender)))
+        (map-set scheduled-contracts contract-id {
+            seller: tx-sender,
+            buyer: buyer,
+            kwh-amount: kwh-amount,
+            locked-price: price-per-kwh,
+            delivery-block: delivery-block,
+            created-at: stacks-block-height,
+            status: "active",
+            escrow-held: true
+        })
+        (var-set next-contract-id (+ contract-id u1))
+        (ok contract-id)
+    )
+)
+
+(define-public (claim-scheduled-delivery (contract-id uint))
+    (let (
+        (contract-data (unwrap! (map-get? scheduled-contracts contract-id) err-contract-not-found))
+        (seller (get seller contract-data))
+        (kwh-amount (get kwh-amount contract-data))
+        (total-price (* kwh-amount (get locked-price contract-data)))
+    )
+        (asserts! (is-eq tx-sender (get buyer contract-data)) err-not-authorized)
+        (asserts! (is-eq (get status contract-data) "active") err-invalid-status)
+        (asserts! (>= stacks-block-height (get delivery-block contract-data)) err-too-early)
+        (asserts! (>= (stx-get-balance tx-sender) total-price) err-insufficient-balance)
+        (try! (stx-transfer? total-price tx-sender seller))
+        (try! (as-contract (ft-transfer? kwh-token kwh-amount tx-sender (get buyer contract-data))))
+        (map-set scheduled-contracts contract-id (merge contract-data {
+            status: "delivered",
+            escrow-held: false
+        }))
+        (ok true)
+    )
+)
+
+(define-public (cancel-scheduled-contract (contract-id uint))
+    (let (
+        (contract-data (unwrap! (map-get? scheduled-contracts contract-id) err-contract-not-found))
+        (kwh-amount (get kwh-amount contract-data))
+    )
+        (asserts! (is-eq tx-sender (get seller contract-data)) err-not-authorized)
+        (asserts! (is-eq (get status contract-data) "active") err-invalid-status)
+        (asserts! (< stacks-block-height (get delivery-block contract-data)) err-delivery-passed)
+        (try! (as-contract (ft-transfer? kwh-token kwh-amount tx-sender (get seller contract-data))))
+        (map-set scheduled-contracts contract-id (merge contract-data {
+            status: "cancelled",
+            escrow-held: false
+        }))
+        (ok true)
+    )
+)
